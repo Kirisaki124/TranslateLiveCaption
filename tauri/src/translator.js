@@ -1,0 +1,93 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
+import { ClaudeCodeTranslator } from './claude-code.js';
+
+// Models that accept the server-side refusal fallback parameter.
+const FALLBACK_MODELS = new Set([
+  'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-fable-5-2', 'claude-fable-5-1',
+]);
+
+export function systemPrompt(targetLanguage) {
+  return [
+    `You are a live subtitle translator. Translate the caption segment you are given into ${targetLanguage}.`,
+    'The text comes from automatic speech recognition, so it can have misheard words, missing punctuation,',
+    'or a sentence split across segments. Translate what the speaker most likely meant, keeping it natural',
+    'and concise like a subtitle. The earlier lines are only there for context: do not translate or repeat them.',
+    `If the segment is already in ${targetLanguage}, return it unchanged.`,
+    'Reply with the translation only: no quotes, notes, or explanations.',
+  ].join(' ');
+}
+
+export class Translator {
+  constructor(config) {
+    this.setConfig(config);
+  }
+
+  setConfig(config) {
+    this.config = config;
+    if (config.provider === 'claude-code') {
+      const prompt = systemPrompt(config.targetLanguage) +
+        ' Each user message is a new segment; your earlier replies are context only.';
+      if (this.claudeCode) this.claudeCode.setConfig(config, prompt);
+      else this.claudeCode = new ClaudeCodeTranslator(config, prompt);
+      return;
+    }
+    if (this.claudeCode) { this.claudeCode.stop(); this.claudeCode = null; }
+    // Requests go through Tauri's native HTTP client (no browser CORS limits);
+    // the key stays on this machine.
+    this.client = new Anthropic({
+      apiKey: config.apiKey || null,
+      dangerouslyAllowBrowser: true,
+      fetch: tauriFetch,
+    });
+  }
+
+  // Streams the translation of `segment`, calling onDelta with each text chunk.
+  async translate(segment, context, onDelta) {
+    if (this.claudeCode) return this.claudeCode.translate(segment, context, onDelta);
+    const { model, targetLanguage, effort } = this.config;
+    const contextBlock = context.length
+      ? `<earlier_lines>\n${context.join('\n')}\n</earlier_lines>\n\n`
+      : '';
+    const params = {
+      model,
+      max_tokens: 4096,
+      system: systemPrompt(targetLanguage),
+      messages: [{ role: 'user', content: `${contextBlock}<segment>\n${segment}\n</segment>` }],
+    };
+    if (effort) params.output_config = { effort };
+    if (FALLBACK_MODELS.has(model)) {
+      params.betas = ['server-side-fallback-2026-07-01'];
+      params.fallbacks = 'default';
+    }
+
+    const stream = this.client.beta.messages.stream(params);
+    for await (const event of stream) {
+      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+        onDelta(event.delta.text);
+      }
+    }
+    const message = await stream.finalMessage();
+    if (message.stop_reason === 'refusal') {
+      throw new Error('Claude declined to translate this segment');
+    }
+    return message;
+  }
+
+  stop() {
+    if (this.claudeCode) this.claudeCode.stop();
+  }
+}
+
+export function describeError(err) {
+  if (err instanceof Anthropic.AuthenticationError) {
+    return 'API key missing or invalid: enter it in the Key box';
+  }
+  if (err instanceof Anthropic.RateLimitError) return 'Rate limited by the API, retrying on the next line';
+  if (err instanceof Anthropic.NotFoundError) return 'Model not found';
+  if (err instanceof Anthropic.APIConnectionError) return 'Cannot reach the Claude API (network?)';
+  if (err instanceof Anthropic.APIError) {
+    return `API error ${err.status ?? ''}: ${err.error?.error?.message || err.message}`;
+  }
+  return err?.message || String(err);
+}

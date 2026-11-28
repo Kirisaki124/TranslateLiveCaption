@@ -1,0 +1,14 @@
+{
+  "provider": "claude-code",
+  "apiKey": "",
+  "awsRegion": "",
+  "awsProfile": "",
+  "bedrockApiKey": "",
+  "model": "claude-haiku-5-5",
+  "effort": "low",
+  "contextLines": 6,
+  "maxConcurrent": 3,
+  "idleMs": 1200,
+  "fontSize": 26,
+  "showOriginal": true
+}
